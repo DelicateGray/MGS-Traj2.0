@@ -1,6 +1,0 @@
-{
-    "python-envs.defaultEnvManager": "ms-python.python:conda",
-    "python-envs.defaultPackageManager": "ms-python.python:conda",
-    "python.defaultInterpreterPath": "/home/wyf/miniconda3/envs/MGS/bin/python",
-    "python.terminal.activateEnvironment": true
-}

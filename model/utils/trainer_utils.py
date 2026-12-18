@@ -1,231 +1,180 @@
-import numpy as np
+"""Losses, epoch accounting and coordinate conversion for highD."""
+from collections import defaultdict
 import math
-from LibMTL.weighting import DWA
-from torch.optim.lr_scheduler import LambdaLR
-from torch.utils.tensorboard import SummaryWriter
+
 import torch
 import torch.nn as nn
 
 
-class WarmUpCosineLR:
-    def __init__(self, optimizer, warmup_epoch, T_max, lr_max, lr_min):
-        self.optimizer = optimizer
-        self.warmup_epoch = warmup_epoch
-        self.T_max = T_max
-        self.lr_max = lr_max
-        self.lr_min = lr_min
-        self.lr_lambda = self.lr_max
+class EpochTotals:
+    def __init__(self):
+        self.sums = defaultdict(float)
+        self.counts = defaultdict(int)
 
-    def lr_func(self, epoch):
-        if epoch < self.warmup_epoch:
-            self.lr_lambda = (epoch + 1) / self.warmup_epoch
-        else:
-            self.lr_lambda = (
-                                     self.lr_min
-                                     + 0.5
-                                     * (self.lr_max - self.lr_min)
-                                     * (1 + math.cos(math.pi * (epoch + 1 - self.warmup_epoch) / self.T_max))
-                             ) / self.lr_max
+    def update(self, terms):
+        for name, (mean, count) in terms.items():
+            if count <= 0 or not math.isfinite(mean):
+                raise FloatingPointError(f"{name}: invalid mean {mean} or count {count}")
+            self.sums[name] += mean * count
+            self.counts[name] += count
 
-        return self.lr_lambda
-
-    def get_lr_scheduler(self):
-        return LambdaLR(self.optimizer, lr_lambda=self.lr_func)
+    def means(self):
+        if not self.counts:
+            raise ValueError("No supervised samples")
+        result = {name: total / self.counts[name] for name, total in self.sums.items()}
+        result["Total"] = sum(result.values())
+        return result
 
 
-class WarmUpExponentialLR:
-    def __init__(self, optimizer, warmup_epoch, base_ratio):
-        self.optimizer = optimizer
-        self.warmup_epoch = warmup_epoch
-        self.base_ratio = base_ratio
-
-    def lr_func(self, epoch):
-        if epoch < self.warmup_epoch:
-            return (epoch + 1) / self.warmup_epoch
-        else:
-            return self.base_ratio ** (epoch + 1 - self.warmup_epoch)
-
-    def get_lr_scheduler(self):
-        return LambdaLR(self.optimizer, lr_lambda=self.lr_func)
-
-
-class EarlyStopping:
-    def __init__(self, patience, checkpoint_dir):
-        self.patience = patience
-        self.counter = 0
-        self.best_val_loss = None
-        self.checkpoint_dir = checkpoint_dir
-        self.checkpoint = []
-        self.epoch = 0
-        self.TrainLosses = None
-        self.ValLosses = None
-        self.model = None
-
-    def __call__(self, epoch, TrainLosses, ValLosses, model):
-        self.epoch = epoch
-        self.TrainLosses = TrainLosses
-        self.ValLosses = ValLosses
-        self.model = model
-        if self.best_val_loss is None:
-            self.save_checkpoint()
-        else:
-            if self.ValLosses["Total"] >= self.best_val_loss:
-                self.counter += 1
-                print(
-                    f"Val loss update ({self.best_val_loss:.6f} --> {self.ValLosses['Total']:.6f}).EarlyStopping counter: {self.counter}/{self.patience}."
-                )
-            else:
-                self.save_checkpoint()
-                self.counter = 0
-
-    def save_checkpoint(self):
-        if self.best_val_loss is None:
-            print(
-                f"Val loss update (None --> {self.ValLosses['Total']:.6f}).Saving checkpoint..."
-            )
-        else:
-            print(
-                f"Val loss update ({self.best_val_loss:.6f} --> {self.ValLosses['Total']:.6f}).Saving checkpoint..."
-            )
-        checkpoint_path = f"{self.checkpoint_dir}/checkpoint_{self.epoch}_{self.TrainLosses['Total']:.6f}_{self.ValLosses['Total']:.6f}_.pth"
-        self.best_val_loss = self.ValLosses['Total']
-        self.checkpoint.append({self.epoch: checkpoint_path})
-        torch.save(self.model, checkpoint_path)
+def prediction_loss(pred, target, settings, pos_std):
+    if pred.shape != target.shape or pred.shape[1:] != (25, 2):
+        raise ValueError("Expected single-mode predictions and labels [B,25,2]")
+    error = pred - target
+    if settings["loss_mode"] == "z_l1":
+        return error.abs().mean()
+    if settings["loss_mode"] != "meter_l1":
+        raise ValueError("Unknown loss mode")
+    meters = error * torch.as_tensor(pos_std, device=pred.device, dtype=pred.dtype)
+    axes = pred.new_tensor(settings["axis_weights"])
+    loss = (meters.abs() * axes).mean()
+    if settings["near_weight"]:
+        # Interpolate signed position errors, then take absolute values.
+        nearby = torch.stack([meters[:, 0], meters[:, 5].lerp(meters[:, 6], .25),
+                              meters[:, 14].lerp(meters[:, 15], .25)], dim=1)
+        loss = loss + settings["near_weight"] * (nearby.abs() * axes).mean()
+    return loss
 
 
-class RebuildCriterion(DWA):
-    def __init__(self, T, task, max_epoch, rep_grad, device, log_dir, kinematic=True, dwa=True):
-        super(RebuildCriterion, self).__init__()
-        self.epoch = 0
-        self.T = T
-        self.task = task
-        self.max_epoch = max_epoch
-        self.task_num = len(self.task.keys())
-        self.rep_grad = rep_grad
-        self.device = device
-        self.loss_writer = SummaryWriter(log_dir)
-        self.kinematic = kinematic
-        self.dwa = dwa
-        self.loss_func = nn.L1Loss()
-        self.train_loss_buffer = np.zeros((self.task_num, max_epoch))
-        self.weight_buffer = {"RTR_R": np.zeros(max_epoch), "RTR_K": np.zeros(max_epoch), "RTR": np.zeros(max_epoch),
-                              "STR": np.zeros(max_epoch)}
-        self.init_weights()
-
-    def __call__(self, epoch, TrainLosses, ValLosses):
-        # 保存当前epoch的损失
-        for key1, key2 in zip(TrainLosses.keys(), ValLosses.keys()):
-            if TrainLosses[key1]:
-                self.loss_writer.add_scalar(f"{key1} Train Loss", TrainLosses[key1], epoch)
-            if ValLosses[key2]:
-                self.loss_writer.add_scalar(f"{key2} Val Loss", ValLosses[key2], epoch)
-        # 保存当前epoch的权重
-        if self.task["RTR"]:
-            self.loss_writer.add_scalar(f"RTR_R Weight", self.weight_buffer["RTR_R"][epoch], epoch)
-            self.loss_writer.add_scalar(f"RTR_K Weight", self.weight_buffer["RTR_K"][epoch], epoch)
-            self.loss_writer.add_scalar(f"RTR Weight", self.weight_buffer["RTR"][epoch], epoch)
-        if self.task["STR"]:
-            self.loss_writer.add_scalar(f"STR Weight", self.weight_buffer["STR"][epoch], epoch)
-        # 更新当前epoch的训练损失
-        self.train_loss_buffer[:, epoch] = np.array([TrainLosses[key] for key in self.task.keys()])
-        # 计算下一个epoch中RTR和STR任务的损失权重
-        if epoch < self.max_epoch - 1:
-            self.epoch = epoch + 1
-            # 计算RTR任务中重构损失和运动学损失的权重
-            if self.task["RTR"]:
-                if self.kinematic:
-                    self.weight_buffer["RTR_K"][self.epoch] = TrainLosses["RTR_R"] / (
-                            TrainLosses["RTR_R"] + TrainLosses["RTR_K"])
-                else:
-                    self.weight_buffer["RTR_K"][self.epoch] = 0
-            # 计算RTR损失和STR损失的权重
-            if self.task["RTR"] and self.task["STR"]:
-                if self.dwa:
-                    self.weight_buffer["RTR"][self.epoch], self.weight_buffer["STR"][self.epoch] = self.backward(
-                        torch.tensor([TrainLosses[key] for key in self.task.keys()], requires_grad=True).to(
-                            self.device),
-                        T=self.T,
-                    )
-            # 其余情况按照使用初始化权重，无需额外计算
-
-    def init_weights(self):
-        if self.task["RTR"] == 1:
-            self.weight_buffer["RTR"] = np.ones(self.max_epoch)
-            self.weight_buffer["RTR_R"] = np.ones(self.max_epoch)
-            if self.kinematic:
-                self.weight_buffer["RTR_K"] = np.ones(self.max_epoch)
-        if self.task["STR"] == 1:
-            self.weight_buffer["STR"] = np.ones(self.max_epoch)
-
-    def compute_rtr_loss(self, rtr_out):
-        rebuilding_loss, kinematic_loss, rtr_loss = torch.tensor(0.0).to(self.device), torch.tensor(0.0).to(
-            self.device), torch.tensor(0.0).to(self.device)
-        if rtr_out:
-            rtr_rebuild, rtr_kinematic, rtr_target, _, _ = rtr_out
-            rebuilding_loss = self.loss_func(rtr_rebuild, rtr_target)
-            kinematic_loss = self.loss_func(rtr_kinematic, rtr_target)
-            rtr_loss = self.weight_buffer["RTR_R"][self.epoch] * rebuilding_loss + self.weight_buffer["RTR_K"][
-                self.epoch] * kinematic_loss
-
-        return rebuilding_loss, kinematic_loss, rtr_loss
-
-    def compute_str_loss(self, str_out):
-        str_loss = torch.tensor(0.0).to(self.device)
-        if str_out:
-            str_rebuild, str_target, _, _ = str_out
-            str_loss = self.loss_func(str_rebuild, str_target)
-        return str_loss
-
-    def compute_loss(self, outputs):
-        losses = {"RTR_R": 0, "RTR_K": 0, "RTR": 0, "STR": 0, "Total": 0}
-        losses["RTR_R"], losses["RTR_K"], losses["RTR"] = self.compute_rtr_loss(outputs["RTR"])
-        losses["STR"] = self.compute_str_loss(outputs["STR"])
-        losses["Total"] = self.weight_buffer["RTR"][self.epoch] * losses["RTR"] + self.weight_buffer["STR"][
-            self.epoch] * losses["STR"]
-
-        return losses
-
-
-class PredCriterion:
-    def __init__(self, log_dir):
-        super(PredCriterion, self).__init__()
-        self.loss_writer = SummaryWriter(log_dir)
-        self.loss_func = nn.L1Loss()
-
-    def __call__(self, epoch, TrainLoss, ValLoss):
-        self.loss_writer.add_scalar(f"Train Loss", TrainLoss["Total"], epoch)
-        self.loss_writer.add_scalar(f"Val Loss", ValLoss["Total"], epoch)
-
-    def compute_loss(self, pred, target):
-        loss = self.loss_func(pred, target)
-
-        return loss
+def sampling_weights(traj, stats, factor):
+    """Predeclared history-only buckets. Labels and neighbor futures are never used."""
+    history = traj[:, 0, :15, 2:6]
+    mu = torch.as_tensor(list(stats["vel_mean"]) + list(stats["acc_mean"]))
+    sd = torch.as_tensor(list(stats["vel_std"]) + list(stats["acc_std"]))
+    features = history * sd + mu
+    peaks = features[:, :, 1:].abs().amax(1)
+    low = features[:, -1, :2].norm(dim=-1) < 10
+    vy, ax, ay = peaks[:, 0] >= .5, peaks[:, 1] >= 1.5, peaks[:, 2] >= .5
+    dynamic = ax | ay | vy
+    weight = torch.ones(len(traj), dtype=torch.float64)
+    weight[low | dynamic] = factor
+    audit = {key: int(bucket.sum()) for key, bucket in
+             dict(low_speed=low, high_dynamic=dynamic, abs_ax_ge_1p5=ax,
+                  abs_ay_ge_0p5=ay, abs_vy_ge_0p5=vy, upweight_candidates=low | dynamic).items()}
+    audit.update(factor=factor, n=len(traj), effective_n=float(weight.sum() ** 2 / weight.square().sum()),
+                 history_peak_vy_ax_ay=peaks.amax(0).tolist())
+    return weight, audit
 
 
 class CoordinateInverse:
+    """Invert a batch once, leaving the supplied tensors untouched."""
     def __init__(self, seqs, meta, meta_index):
-        self.seqs = seqs
-        self.meta = meta
-        self.meta_index = meta_index
+        self.seqs, self.meta, self.meta_index = seqs, meta, meta_index
 
     def batch_inverse(self):
-        for i in range(self.meta_index.shape[0]):
-            for seq in self.seqs:
-                seq[i, ...] = self.scenario_inverse(seq[i, ...], self.meta[self.meta_index[i]])
-        return self.seqs
+        if any(len(seq) != len(self.meta_index) for seq in self.seqs):
+            raise ValueError("Metadata and sequence counts differ")
+        return [torch.stack([self.scenario_inverse(seq[i], self.meta[int(idx)])
+                             for i, idx in enumerate(self.meta_index)]) for seq in self.seqs]
 
-    def scenario_inverse(self, seq, meta):
-        seq_inv = seq
-        xc, yc = meta["centerPoint"]
-        xmin, xmax, ymin, ymax = meta["axisRange"]
+    @staticmethod
+    def scenario_inverse(seq, meta):
+        if meta.get("norm_method") != "zscore" or not meta.get("norm_stats"):
+            raise ValueError("highD requires train-only Z-score statistics")
+        stats = meta["norm_stats"]
+        out = seq.clone()
+        for start, field in ((0, "pos"), (2, "vel"), (4, "acc")):
+            if seq.size(-1) >= start + 2:
+                sd = seq.new_tensor(stats[field + "_std"])
+                mean = seq.new_tensor(stats[field + "_mean"])
+                out[..., start:start+2] = seq[..., start:start+2] * sd + mean
+        out[..., :2] += seq.new_tensor(meta["centerPoint"])
+        return out
 
-        seq_inv[..., 0] = seq_inv[..., 0] * (xmax - xmin) + xc
-        seq_inv[..., 1] = seq_inv[..., 1] * (ymax - ymin) + yc
-        if seq_inv.shape[-1] > 2:
-            for idx in range(2, seq_inv.shape[-1]):
-                if idx == 2 or idx == 4:
-                    seq_inv[..., idx] *= (xmax - xmin)
-                elif idx == 3 or idx == 5:
-                    seq_inv[..., idx] *= (ymax - ymin)
 
-        return seq_inv
+# Kept for the original, separate multi-modal unit tests.
+class MultiModalCriterion:
+    """
+    多模态轨迹预测损失函数。
+
+    组合:
+      1. Goal Loss: 目标点回归 L1 + 置信度交叉熵
+      2. Trajectory Loss: Winner-Takes-All min-of-K L1
+      3. (可选) Diversity Loss: 促进模态多样性
+
+    Total = λ_goal × GoalLoss + λ_traj × TrajLoss
+
+    Args:
+        log_dir:           TensorBoard 日志目录。
+        goal_loss_weight:  目标损失权重 λ_goal。
+        traj_loss_weight:  轨迹损失权重 λ_traj。
+        K:                 模态数。
+    """
+
+    def __init__(
+        self, log_dir, goal_loss_weight=1.0, traj_loss_weight=1.0, K=6,
+    ):
+        from torch.utils.tensorboard import SummaryWriter
+        self.loss_writer = SummaryWriter(log_dir)
+        self.loss_func = nn.L1Loss()
+        self.ce_loss = nn.CrossEntropyLoss()
+        self.goal_weight = goal_loss_weight
+        self.traj_weight = traj_loss_weight
+        self.K = K
+
+    def __call__(self, epoch, TrainLoss, ValLoss):
+        for key in TrainLoss:
+            if TrainLoss[key]:
+                self.loss_writer.add_scalar(f"Train/{key}", TrainLoss[key], epoch)
+        for key in ValLoss:
+            if ValLoss[key]:
+                self.loss_writer.add_scalar(f"Val/{key}", ValLoss[key], epoch)
+
+    def compute_loss(self, pred_trajs, pred_goals, pred_scores,
+                     target_traj, target_goal):
+        """
+        Args:
+            pred_trajs:  (B, K, Tf, 2)  — K 条预测轨迹
+            pred_goals:  (B, K, 2)     — K 个目标点
+            pred_scores: (B, K)        — K 个置信度 logits
+            target_traj: (B, Tf, 2)    — GT 轨迹
+            target_goal: (B, 2)        — GT 终点
+        Returns:
+            {"Goal":..., "Traj":..., "Total":...}
+        """
+        B = pred_trajs.shape[0]
+        batch_index = torch.arange(B, device=pred_trajs.device)
+
+        # ── Goal Loss: min-of-K L1 regression + CE on confidence ──
+        goal_err = torch.norm(
+            pred_goals - target_goal.unsqueeze(1), p=1, dim=-1
+        )  # (B, K)
+        best_goal_idx = goal_err.argmin(dim=1)
+        goal_reg_loss = self.loss_func(
+            pred_goals[batch_index, best_goal_idx], target_goal,
+        )
+        # confidence: pseudo-label = index of min-FDE modality
+        fde = torch.norm(
+            pred_trajs[:, :, -1, :] - target_traj[:, -1, :].unsqueeze(1),
+            p=2, dim=-1,
+        )  # (B, K)
+        conf_loss = self.ce_loss(pred_scores, fde.argmin(dim=1))
+        goal_loss = goal_reg_loss + conf_loss
+
+        # ── Trajectory Loss: Winner-Takes-All ──
+        traj_err = torch.norm(
+            pred_trajs - target_traj.unsqueeze(1), p=1, dim=(-2, -1)
+        )  # (B, K)
+        best_idx = traj_err.argmin(dim=1)
+        traj_loss = self.loss_func(
+            pred_trajs[batch_index, best_idx], target_traj,
+        )
+
+        total = self.goal_weight * goal_loss + self.traj_weight * traj_loss
+
+        return {
+            "Goal":  goal_loss,
+            "Traj":  traj_loss,
+            "Total": total,
+        }
+
+

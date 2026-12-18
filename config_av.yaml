@@ -1,0 +1,71 @@
+#重构网络参数
+rebuild :
+  epochs : 50                
+  warmup_epochs : 5
+  patience : 20
+  default_lr : 0.00005
+  weight_decay : 0.0002
+  max_drop_prob : 0.2
+  alpha : 0.5
+  beta : 0.6
+  device_str : "cuda:7"
+  sample_ratio : 1
+  task :
+    RTR : 1
+    STR : 1
+  pretrained_model_path: 
+  freeze_tsnet: false          
+  kinematic : 1
+  dwa : 1
+  test_model_path : None
+  
+#预测网络参数
+pred :
+  epochs : 50               
+  warmup_epochs : 5
+  patience : 20
+  default_lr : 0.0001
+  weight_decay : 0.0002
+  max_drop_prob : 0.2
+  device_str : "cuda:7"
+  sample_ratio : 1
+  task :
+    RTR : 1
+    STR : 1
+  pretrained_model_path : "./log/rebuild/11/2026-06-17-09_54_32/checkpoint/checkpoint_49_last_0.035000_0.034982_.pth"    # 由 rebuild 后自动填充
+  test_model_path : 
+  multi_modal : true          # false=单模态(HighD legacy) / true=K模态Goal-Conditioned
+#公共参数
+common :
+  data_dir : "/data/wyf/av2_processed"
+  log_dir : "./log"
+  sampling_frequency : 10        # Argoverse 原生频率 (Hz)
+  downsampling_rate : 1          # AV2 不下采样，保持 10 Hz
+  his_horizon : 3                # 历史时域 (秒)
+  fut_horizon : 5                # 未来时域 (秒)
+  lanepoint_num : 20
+  lanepoint_interval : 2.0       # AV2 车道点间隔 (米)
+  B : 128
+  N : 11
+  Th : &Th 30                    # AV2 @10Hz: 3s×10=30步
+  Tf : 50                        # AV2 @10Hz: 5s×10=50步
+  T : 80
+  D : 6                       # 特征维度 (x, y, vx, vy, ax, ay) — Phase 0 纯运动学
+  
+  # ── Phase 0: Z-score 归一化 ──
+  norm_method : "zscore"      # "zscore" | "range" (旧版向后兼容)
+  
+  # ── 多模态预测参数 ──
+  K : 6                        # 模态数（候选轨迹数）
+  use_lanes : true             # 是否使用车道/地图信息
+  D_lane : 5                   # 车道点特征维度 (x,y,dx,dy,lane_id)
+  L_lanes : 50                 # 最大车道段数
+  
+  # ── 模型结构深度 ──
+  pe_type : "learned"           # "learned" | "sinusoidal" | "none"  位置编码类型
+  stnet_depth : 2
+  aggnet_depth : 1
+  socialnet_depth : 3
+  Lmax : *Th
+  De : 256
+  head_num : 8

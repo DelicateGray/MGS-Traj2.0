@@ -1,4 +1,10 @@
-.idea/
 __pycache__/
-debug
+*.py[cod]
+.pytest_cache/
+runs/
 log/
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.log

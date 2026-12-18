@@ -1,0 +1,6 @@
+# Python 3.10.19, verified with torch 2.0.0+cu118 on this host.
+# Choose a PyTorch build compatible with the GPU driver.
+torch==2.0.0
+numpy==1.26.4
+pandas==2.2.3
+PyYAML==6.0.2

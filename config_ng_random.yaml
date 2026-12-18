@@ -1,0 +1,75 @@
+# NGSIM：场景随机切分的无地图编码对照实验。
+rebuild:
+  epochs: 60
+  warmup_epochs: 2
+  patience: 5
+  default_lr: 0.00005
+  weight_decay: 0.0002
+  max_drop_prob: 0.2
+  alpha: 0.5
+  beta: 0.6
+  device_str: "cuda:1"
+  sample_ratio: 1
+  task:
+    RTR: 1
+    STR: 1
+  pretrained_model_path:
+  freeze_tsnet: false
+  kinematic: 1
+  dwa: 1
+  test_model_path: null
+
+pred:
+  epochs: 70
+  warmup_epochs: 3
+  patience: 7
+  default_lr: 0.00005
+  weight_decay: 0.0002
+  max_drop_prob: 0.2
+  device_str: "cuda:1"
+  sample_ratio: 1
+  task:
+    RTR: 1
+    STR: 1
+  pretrained_model_path:
+  test_model_path: null
+  multi_modal: false
+
+common:
+  raw_data_path: "/data/wyf/NGSIM/NGSIM.csv"
+  # 复用录制片段缓存中的同一批场景，避免第二次读取原始 1.5 GB CSV。
+  source_cache_dir: "/data/wyf/NGSIM/processed_recording"
+  data_dir: "/data/wyf/NGSIM/processed_random"
+  log_dir: "./log/ngsim_random"
+  sampling_frequency: 10
+  downsampling_rate: 1
+  his_horizon: 3
+  fut_horizon: 5
+  Th: &Th 30
+  Tf: 50
+  T: 80
+  D: 6
+  N: 11
+  B: 128
+  norm_method: "zscore"
+
+  split_strategy: "random"
+  split_seed: 42
+  recording_duration_ms: 900000
+  smooth_window: 7
+  smooth_polyorder: 2
+  min_neighbor_history_steps: 10
+
+  use_lanes: false
+  K: 1
+  D_lane: 0
+  L_lanes: 0
+  lanepoint_num: 0
+  lanepoint_interval: 0.0
+  pe_type: "learned"
+  stnet_depth: 2
+  aggnet_depth: 1
+  socialnet_depth: 3
+  Lmax: *Th
+  De: 256
+  head_num: 8

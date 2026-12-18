@@ -1,310 +1,110 @@
-import copy
-import os
-import time
+"""Single-mode prediction and explicit frozen evaluation."""
+from pathlib import Path
+import tempfile
 
-from torch.utils.data import DataLoader
-import joblib
-import torch
+import numpy as np
 import yaml
-from tabulate import tabulate
-from torch.optim import AdamW
-from torch.utils.tensorboard import SummaryWriter
-from tqdm.auto import tqdm
 
-from metric.rmse_new import RMSE
-from metric.ade import ADE
-from metric.fde import FDE
+import torch
+
+from config import seed_everything
+from metric.highd import evaluate
+from model.highd_runtime import (Cache, digest, load_json, make_loader, read_pt, save_json, sha256,
+                                 verify_best)
+from model.highd_trainer import HighDTrainer
 from model.pred_model import PredNet
-from model.utils.trainer_utils import (
-    WarmUpCosineLR,
-    EarlyStopping,
-    PredCriterion,
-    CoordinateInverse,
-)
+from model.utils.trainer_utils import prediction_loss
 
 
-class PredTrainer:
-    """
-        预测模型的训练器
-        参数
-           config：参数配置
-    """
-    def __init__(self, config):
-        self.config = config
-        self.task = self.config["pred"]["task"]
-        self.pretrained_model_path = self.config["pred"]["pretrained_model_path"]
-        self.sample_ratio = self.config["pred"]["sample_ratio"]
-        self.epoch = 0
-        self.device = torch.device(self.config["pred"]["device_str"])
-        self.train_time = time.strftime("%Y-%m-%d-%H_%M_%S", time.localtime())
-        self.data_dir = f"{self.config['common']['data_dir']}/pred"
-        self.log_dir = f"{self.config['common']['log_dir']}/pred/{self.task['RTR']}{self.task['STR']}/{self.train_time}"
-        self.checkpoint_dir = f"{self.config['common']['log_dir']}/pred/{self.task['RTR']}{self.task['STR']}/{self.train_time}/checkpoint"
-        for path in [self.log_dir, self.checkpoint_dir]:
-            if not os.path.exists(path):
-                os.makedirs(path)
-        train_set = joblib.load(f"{self.data_dir}/train_loader.pkl")
-        val_set = joblib.load(f"{self.data_dir}/val_loader.pkl")
-        test_set = joblib.load(f"{self.data_dir}/test_loader.pkl")
-        self.val_meta = joblib.load(f"{self.data_dir}/val_meta.pkl")
-        self.test_meta = joblib.load(f"{self.data_dir}/test_meta.pkl")
-        
-        self.train_data = DataLoader(
-            train_set,
-            batch_size=self.config['common']['B'],
-            shuffle=True,         
-            num_workers=4,         
-            pin_memory=True,      
-            drop_last=True,
-        )
-        
-        self.val_data = DataLoader(
-            val_set,
-            batch_size=self.config['common']['B'],
-            shuffle=False,
-            num_workers=4,
-            pin_memory=True,
-            drop_last=True
-        )
-        
-        self.test_data = DataLoader(
-            test_set,
-            batch_size=self.config['common']['B'],
-            shuffle=False,
-            num_workers=4,
-            pin_memory=True,
-            drop_last=True
-        )
-        self.model = PredNet(self.config).to(self.device)
-        self.optimizer = AdamW(
-            self.model.parameters(),
-            lr=self.config["pred"]['default_lr'],
-            weight_decay=self.config["pred"]['weight_decay'],
-        )
-        self.scheduler = WarmUpCosineLR(
-            optimizer=self.optimizer,
-            warmup_epoch=self.config['pred']['warmup_epochs'],
-            T_max=self.config['pred']['epochs'] - self.config['pred']['warmup_epochs'],
-            lr_max=self.config['pred']['default_lr'],
-            lr_min=0,
-        ).get_lr_scheduler()
-        self.criterion = PredCriterion(log_dir=self.log_dir)
-        self.early_stopping = EarlyStopping(self.config['pred']['patience'], self.checkpoint_dir)
-        self.lr_writer = SummaryWriter(self.log_dir)
-        self.best = None
+class PredTrainer(HighDTrainer):
+    stage = "pred"
+    metric_name = "rmse_3s"
+    network = PredNet
 
-    def train(self):
-        """
-            训练的主函数，进行多个epoch的迭代优化，每个epoch中分别进行一次训练和一次验证
-        """
-        print(
-            f"\n/*********************************************************************"
-            f" Train {self.task['RTR']}{self.task['STR']} "
-            f"*********************************************************************/\n"
-        )
-        for epoch in range(self.config['pred']['epochs']):
-            print(
-                f"\n/--------------------------------------------------------------------- "
-                f"Epoch: {epoch}/{self.config['pred']['epochs'] - 1}"
-                f" ---------------------------------------------------------------------/"
-            )
-            self.epoch = epoch
-            TrainLosses = self.train_step()
-            ValLosses = self.val_step()
-            self.lr_writer.add_scalar("Learning Rate", self.optimizer.state_dict()["param_groups"][0]["lr"], epoch)
-            self.criterion(epoch, TrainLosses, ValLosses)
-            self.early_stopping(epoch, TrainLosses, ValLosses, self.model)
-            self.scheduler.step()
-            if epoch < self.config['pred']['warmup_epochs']:
-                if self.early_stopping.counter == self.early_stopping.patience:
-                    print(
-                        f"\nStopping too early at epoch {epoch}/{self.config['pred']['warmup_epochs'] - 1}! Recounting..."
-                    )
-                    self.early_stopping.counter = 0
-            elif epoch >= self.config['pred']['warmup_epochs']:
-                if self.early_stopping.counter == self.early_stopping.patience:
-                    print(
-                        f"\n/*********************************************************************"
-                        f" Earlystopping Epoch: {epoch}/{self.config['pred']['epochs'] - 1} "
-                        f"*********************************************************************/"
-                    )
-                    break
-                if epoch + 1 == self.config['pred']['epochs']:
-                    self.early_stopping.save_checkpoint()
-                    print(
-                        f"\n/*********************************************************************"
-                        f" Finished Epoch: {epoch}/{self.config['pred']['epochs'] - 1} "
-                        f"*********************************************************************/"
-                    )
+    def batch(self, x, mask, keys, idx, out_dir):
+        if mask[:, 0, 15:].any():
+            raise ValueError(f"Missing highD target for {keys}")
+        pred = self.model(x[:, :, :15], mask[:, :, :15])
+        loss = prediction_loss(pred, x[:, 0, 15:40, :2], self.settings, self.stats["pos_std"])
+        return {"pred": (loss, len(x))}, None if self.model.training else pred.cpu()
 
-        self.best = self.early_stopping.checkpoint[-1]
-        self.config["pred"]["test_model_path"] = list(self.best.values())[0]
-        with open(f"{self.log_dir}/config.yaml", "w", encoding="utf-8") as file:
-            yaml.dump(self.config, file, default_flow_style=False, allow_unicode=True)
+    def validate(self, out_dir=None):
+        report, batches = self._run(self.val_loader, self.val_keys, out_dir=out_dir)
+        self.predictions = torch.cat(batches)
+        metrics = evaluate(self.predictions, *self.validation.tensors[:2], self.metas,
+                           self.stats, self.future, out_dir)
+        report["metrics"] = metrics
+        return report, [metrics[k] for k in ("rmse_3s", "p99_02s", "fde_5s")]
 
-    def train_step(self):
-        """
-            执行一次训练，按批量输入所有训练集数据，进行前向和反向传播
-        """
-        TrainLosses = {"Total": []}
-        self.model.train()
-        train_batch_num = len(self.train_data)
-        train_bar = tqdm(range(train_batch_num))
-        for i, (traj, traj_mask) in zip(train_bar, self.train_data):
-            if i < int(train_batch_num * self.sample_ratio):
-                traj_his = traj[:, :, : self.config['common']['Th'], :].to(self.device)
-                traj_his_mask = traj_mask[:, :, : self.config['common']['Th']].to(self.device)
-                target = traj[:, 0, -self.config['common']['Tf']:, :2].to(self.device)
-                pred = self.model(traj_his, traj_his_mask)
-                TrainLosses["Total"].append(self.criterion.compute_loss(pred, target))
-                self.optimizer.zero_grad()
-                TrainLosses["Total"][-1].backward()
-                self.optimizer.step()
-                lr = self.optimizer.state_dict()["param_groups"][0]["lr"]
+    @torch.inference_mode()
+    def test(self, checkpoint):
+        """No optimizer or training loader. Smoke can evaluate only its validation subset."""
+        from highd_export import export_package
 
-                train_bar.set_description(
-                    f"<Training>  [Learning Rate]: {lr}  [Train Loss]: {TrainLosses['Total'][-1]:.6f}"
-                )
-            else:
-                break
-
-        train_bar.close()
-        TrainLosses["Total"] = torch.tensor(TrainLosses["Total"]).mean()
-        TrainLossTable = tabulate(
-            [["Train Loss"], [f"{TrainLosses['Total']:.6f}"]],
-            headers="firstrow",
-            tablefmt="simple_outline",
-            numalign="center",
-            stralign="center",
-        )
-        print(f"\n{TrainLossTable}\n")
-
-        return TrainLosses
-
-    def val_step(self):
-        """
-            执行一次验证，按批量输入所有验证集数据，验证模型的预测损失
-        """
-        ValLosses = {"Total": []}
-        self.model.eval()
-        with torch.no_grad():
-            val_batch_num = len(self.val_data)
-            val_bar = tqdm(range(val_batch_num))
-            for i, (traj, traj_mask), meta in zip(val_bar, self.val_data, self.val_meta):
-                if i < int(val_batch_num * self.sample_ratio):
-                    traj_his = traj[:, :, : self.config['common']['Th'], :].to(self.device)
-                    traj_his_mask = traj_mask[:, :, : self.config['common']['Th']].to(self.device)
-                    target = traj[:, 0, self.config['common']['Th']:, :2].to(self.device)
-                    pred = self.model(traj_his, traj_his_mask)
-                    ValLosses["Total"].append(self.criterion.compute_loss(pred, target))
-                    val_bar.set_description(
-                        f"<Validation>  [Val Loss]: {ValLosses['Total'][-1].item():.6f}"
-                    )
-                else:
-                    break
-            val_bar.close()
-        ValLosses["Total"] = torch.tensor(ValLosses["Total"]).mean()
-        ValLossTable = tabulate(
-            [["Val Loss"], [f"{ValLosses['Total']:.6f}"]],
-            headers="firstrow",
-            tablefmt="simple_outline",
-            numalign="center",
-            stralign="center",
-        )
-        print(f"\n{ValLossTable}", )
-
-        return ValLosses
-
-    def test(self, model_path=None):
-        """
-            测试主函数，按批量输入所有测试集数据，测试训练完成的预测模型的损失和误差
-        """
-        if self.config["pred"]["test_model_path"] is None:
-            self.config["pred"]["test_model_path"] = list(self.best.values())[0]
-            with open(f"{self.log_dir}/config.yaml", "w", encoding="utf-8") as file:
-                yaml.dump(self.config, file, default_flow_style=False, allow_unicode=True)
-        if model_path is None:
-            model_path = self.config["pred"]["test_model_path"]
-        self.model = torch.load(model_path, map_location=self.device)
-        TestLosses = {"Total": []}
-        TestMetrics = {
-            "RMSE_X": [RMSE().to(self.device), RMSE().to(self.device), RMSE().to(self.device), RMSE().to(self.device),
-                       RMSE().to(self.device)],
-            "RMSE_Y": [RMSE().to(self.device), RMSE().to(self.device), RMSE().to(self.device), RMSE().to(self.device),
-                       RMSE().to(self.device)],
-            "RMSE": [RMSE().to(self.device), RMSE().to(self.device), RMSE().to(self.device), RMSE().to(self.device),
-                     RMSE().to(self.device)],
-            "ADE": [ADE().to(self.device), ADE().to(self.device), ADE().to(self.device), ADE().to(self.device),
-                    ADE().to(self.device)],
-            "FDE": [FDE().to(self.device), FDE().to(self.device), FDE().to(self.device), FDE().to(self.device),
-                    FDE().to(self.device)]
-        }
-        TestTraj = {"Pred": []}
-        self.model.eval()
-        with torch.no_grad():
-            test_bacth_num = len(self.test_data)
-            test_bar = tqdm(range(test_bacth_num))
-            for i, (traj, traj_mask), meta in zip(test_bar, self.test_data, self.test_meta):
-                if i < int(test_bacth_num * self.sample_ratio):
-                    traj_his = traj[:, :, : self.config['common']['Th'], :].to(self.device)
-                    traj_his_mask = traj_mask[:, :, : self.config['common']['Th']].to(self.device)
-                    target = traj[:, 0, self.config['common']['Th']:, :2].to(self.device)
-                    pred = self.model(traj_his, traj_his_mask)
-                    TestLosses["Total"].append(self.criterion.compute_loss(pred, target))
-                    pred_m, target_m = CoordinateInverse([pred, target], meta,
-                                                         torch.arange(len(meta))).batch_inverse()
-                    TestTraj["Pred"].append(copy.deepcopy(pred_m.cpu().detach().numpy()))
-                    for t in range(1, 6):
-                        # Calculate RMSE
-                        TestMetrics["RMSE_X"][t - 1].update(pred_m[..., :t * 5, 0], target_m[..., :t * 5, 0])
-                        TestMetrics["RMSE_Y"][t - 1].update(pred_m[..., :t * 5, 1], target_m[..., :t * 5, 1])
-                        TestMetrics["RMSE"][t - 1].update(pred_m[..., :t * 5, :], target_m[..., :t * 5, :])
-                        # Calculate ADE & FDE
-                        TestMetrics["ADE"][t - 1].update(pred_m[..., :t * 5, :], target_m[..., :t * 5, :])
-                        TestMetrics["FDE"][t - 1].update(pred_m[..., :t * 5, :], target_m[..., :t * 5, :])
-
-                    test_bar.set_description(
-                        f"<Testing>  [Test Loss]: {TestLosses['Total'][-1].item():.6f}"
-                    )
-                else:
-                    break
-            test_bar.close()
-        # 合并、打印最优模型损失和指标
-        TestLosses['Total'] = torch.tensor(TestLosses['Total']).mean()
-
-        for key in TestMetrics.keys():
-            for t in range(1, 6):
-                TestMetrics[key][t - 1] = TestMetrics[key][t - 1].compute()
-        TestLossTable = tabulate(
-            [["Test Loss"], [f"{TestLosses['Total']:.6f}"]],
-            headers="firstrow",
-            tablefmt="simple_outline",
-            numalign="center",
-            stralign="center",
-        )
-        TestMetricTable = tabulate(
-            [["Time Horizon", "RMSE_X", "RMSE_Y", "RMSE", "ADE", "FDE"],
-             ["1s", f"{TestMetrics['RMSE_X'][0]:.6f}", f"{TestMetrics['RMSE_Y'][0]:.6f}",
-              f"{TestMetrics['RMSE'][0]:.6f}", f"{TestMetrics['ADE'][0]:.6f}", f"{TestMetrics['FDE'][0]:.6f}"],
-             ["2s", f"{TestMetrics['RMSE_X'][1]:.6f}", f"{TestMetrics['RMSE_Y'][1]:.6f}",
-              f"{TestMetrics['RMSE'][1]:.6f}", f"{TestMetrics['ADE'][1]:.6f}", f"{TestMetrics['FDE'][1]:.6f}"],
-             ["3s", f"{TestMetrics['RMSE_X'][2]:.6f}", f"{TestMetrics['RMSE_Y'][2]:.6f}",
-              f"{TestMetrics['RMSE'][2]:.6f}", f"{TestMetrics['ADE'][2]:.6f}", f"{TestMetrics['FDE'][2]:.6f}"],
-             ["4s", f"{TestMetrics['RMSE_X'][3]:.6f}", f"{TestMetrics['RMSE_Y'][3]:.6f}",
-              f"{TestMetrics['RMSE'][3]:.6f}", f"{TestMetrics['ADE'][3]:.6f}", f"{TestMetrics['FDE'][3]:.6f}"],
-             ["5s", f"{TestMetrics['RMSE_X'][4]:.6f}", f"{TestMetrics['RMSE_Y'][4]:.6f}",
-              f"{TestMetrics['RMSE'][4]:.6f}", f"{TestMetrics['ADE'][4]:.6f}", f"{TestMetrics['FDE'][4]:.6f}"]
-             ],
-            headers="firstrow",
-            tablefmt="simple_outline",
-            numalign="center",
-            stralign="center", )
-
-        print(f"\nTesting model path: {model_path}")
-        print(f"\n{TestLossTable}\n")
-        print(f"{TestMetricTable}\n")
-        # 保存最优模型损失和指标
-        with open(f"{self.log_dir}/test_log.txt", "w") as file:
-            file.write(TestLossTable)
-            file.write(f"\n{TestMetricTable}")
-        joblib.dump(TestTraj, f"{self.log_dir}/test_traj.pkl")
+        seed_everything(self.seed)
+        self.cache = Cache(self.config)
+        self.stats = self.cache.stats
+        checkpoint = Path(checkpoint).resolve()
+        if checkpoint.parent != self.folder:
+            raise ValueError("终评路径必须对应本次预测实验")
+        best = verify_best(checkpoint, self.stage, self.cache)
+        complete = self.folder / "completed.json"
+        if not complete.is_file() or load_json(complete)["best"] != best:
+            raise ValueError("预测训练未完成或最佳权重不匹配，不能访问终评集")
+        locked = yaml.safe_load((self.folder / "config_resolved.yaml").read_text(encoding="utf-8"))
+        if best["config_sha256"] != digest(locked):
+            raise ValueError("预测阶段展开配置校验失败")
+        self.settings["pretrained_model_path"] = None
+        locked["pred"]["pretrained_model_path"] = None
+        if locked != self.config:
+            raise ValueError("终评配置与预测阶段不一致")
+        self.model = PredNet(self.config)
+        self.model.load_state_dict(read_pt(checkpoint), strict=True)
+        self.model.to(self.device).eval()
+        run = self.folder.parents[1]
+        smoke = self.common["smoke"]
+        result = "smoke_val" if smoke else "test"
+        # Reserve the output before touching held-out data. A repeated invocation
+        # can retry package verification from the saved results without rescoring.
+        root = run / "evaluation"
+        package = run / "export"
+        if package.exists() and any(package.iterdir()):
+            raise FileExistsError(f"{package} 已存在")
+        metrics = {"val": root / "val"}
+        if not smoke:
+            metrics[result] = root / result
+        self.cache.checked("pred/val_history.npy")
+        val = self.cache.partition("pred", "val")
+        root.mkdir(exist_ok=True)
+        if not any(root.iterdir()):
+            save_json(root / "frozen.json", best)
+        if load_json(root / "frozen.json") != best:
+            raise ValueError("已有终评目录使用了其他权重")
+        for part, directory in metrics.items():
+            if directory.exists():
+                hashes = load_json(directory / "checksums.json")
+                if any(sha256(directory / name) != hashes[name]
+                       for name in ("summary.json", "anomalies.csv", "windows.npz")):
+                    raise ValueError(f"{part} 终评结果校验失败")
+                continue
+            data = val if part == "val" else self.cache.partition("pred", part, terminal=True)
+            self.validation, self.val_keys, self.metas, self.future = data
+            self.val_loader = make_loader(self.validation, self.config,
+                                          torch.Generator().manual_seed(self.seed + 1))
+            with tempfile.TemporaryDirectory(dir=root, prefix=f".{part}-") as temp:
+                staged = Path(temp) / "metrics"
+                report, score = self.validate(staged)
+                save_json(staged / "checksums.json", {f.name: sha256(f) for f in staged.iterdir()})
+                staged.rename(directory)
+            print(f"{result if smoke else part}: n={report['samples']} {score=}")
+        save_json(root / "completed.json", dict(sha256=best["sha256"], partition=result))
+        with np.load(metrics["val"] / "windows.npz", allow_pickle=False) as windows:
+            if not np.array_equal(windows["keys"], np.asarray(val[1])):
+                raise ValueError("验证参考样本顺序不一致")
+            pred_z = torch.from_numpy(windows["pred_z"])
+        with tempfile.TemporaryDirectory(dir=run, prefix=".export-") as temp:
+            staged = Path(temp) / "package"
+            report = export_package(self.config, checkpoint, best, self.stats, *val[0].tensors[:2],
+                                    val[2], pred_z, metrics, staged)
+            staged.rename(package)
+        return report

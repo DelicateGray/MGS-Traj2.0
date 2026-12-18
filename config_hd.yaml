@@ -1,0 +1,67 @@
+# 第二章 highD 单模态主线。相对路径以本工程根目录为准。
+common:
+  raw_data_dir: /data/wyf/highD
+  data_dir: runs/hd_causal_v1_s42/cache
+  log_dir: runs/hd_causal_v1_s42/logs
+  split_file: runs/hd_causal_v1_s42/evidence/split.json
+  feature_version: hd_center_fd_v1
+  seed: 42
+  window_stride_frames: 200
+  sampling_frequency: 25
+  downsampling_rate: 5
+  his_horizon: 3
+  fut_horizon: 5
+  B: 128
+  num_workers: 0
+  N: 11
+  Th: 15
+  Tf: 25
+  T: 40
+  D: 6
+  norm_method: zscore
+  use_lanes: false
+  pe_type: learned
+  stnet_depth: 2
+  aggnet_depth: 1
+  socialnet_depth: 3
+  Lmax: 15
+  De: 256
+  head_num: 8
+
+rebuild:
+  epochs: 70
+  warmup_epochs: 2
+  patience: 20
+  default_lr: 0.00005
+  weight_decay: 0.0002
+  max_drop_prob: 0.2
+  alpha: 0.5
+  beta: 0.6
+  device_str: cuda:0
+  sample_ratio: 1
+  task: {RTR: 1, STR: 1}
+  pretrained_model_path: null
+  freeze_tsnet: false
+  kinematic: 0
+  dwa: 0
+  test_model_path: null
+
+pred:
+  epochs: 150
+  warmup_epochs: 2
+  patience: 20
+  default_lr: 0.00005
+  weight_decay: 0.0002
+  max_drop_prob: 0.2
+  device_str: cuda:0
+  sample_ratio: 1
+  task: {RTR: 1, STR: 1}
+  pretrained_model_path: null
+  test_model_path: null
+  multi_modal: false
+  run_test_after_train: false
+  loss_mode: z_l1
+  # 以下选项只供单独的对照实验使用
+  axis_weights: [1.0, 1.0]
+  near_weight: 0.0
+  dynamic_weight: 1.0

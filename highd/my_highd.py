@@ -1,635 +1,339 @@
-import os
+"""Recording-isolated highD cache writer for both MGS training stages."""
+import csv
+import hashlib
+import json
+import pickle
+import tempfile
+from collections import Counter, defaultdict
+from pathlib import Path
 
-import joblib
 import numpy as np
+import pandas as pd
 import torch
-import torch.nn.utils.rnn as rnn_utils
-import torch.utils.data as data
-from einops import rearrange
-from scipy.interpolate import interp1d
-from sklearn.model_selection import train_test_split
-from tqdm.auto import tqdm
+from torch.utils.data import TensorDataset
 
-from config import *
-from highd.api import main, read_csv
+from highd.causal_features import (
+    COLUMNS, FEATURE_VERSION, REGIONS, Track, build_history, future_centers, window_starts,
+)
+
+SMOKE_LIMIT = 513
+FORMAT = "highd_tensor_dataset_v1"
+SPLITS = ("train", "val", "test")
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        for block in iter(lambda: stream.read(2**20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def _write_json(path, obj):
+    with path.open("x", encoding="utf-8") as stream:
+        json.dump(obj, stream, indent=2, sort_keys=True, allow_nan=False)
+
+
+def _freeze(path, expected):
+    if not path.exists():
+        _write_json(path, expected)
+    actual = json.loads(path.read_text(encoding="utf-8"))
+    if actual != expected:
+        raise ValueError(f"Data differs from frozen {path}. Use a fresh run directory.")
+    return actual
+
+
+def check_split(split, smoke):
+    if smoke:
+        if split != {"train":[1], "val":[2]}:
+            raise ValueError("Smoke requires only train 01, val 02")
+        return
+    if set(split) != set(SPLITS):
+        raise ValueError("Expected train, val and test")
+    ids = [i for name in SPLITS for i in split[name]]
+    if (sorted(ids) != list(range(1, 61)) or split["val"] != [2,5,9,23,56,59]
+            or split["test"] != [3,6,10,24,57,60]):
+        raise ValueError("Expected fixed, disjoint highD recording split 48/6/6")
+
+
+def inventory(raw, split_file, smoke, stride):
+    """Recheck inputs on every build. Smoke never opens held-out CSVs."""
+    locations = defaultdict(list)
+    hashes, capacity = {}, {}
+    for rid in range(1, 3 if smoke else 61):
+        paths = [raw / f"{rid:02d}_{s}.csv" for s in ("tracks","tracksMeta","recordingMeta")]
+        for path in paths:
+            if not path.stat().st_size:
+                raise ValueError(f"Empty raw file: {path}")
+            hashes[path.name] = sha256(path)
+        with paths[2].open(encoding="utf-8-sig", newline="") as f:
+            info, = csv.DictReader(f)
+        if int(info["id"]) != rid or float(info["frameRate"]) != 25:
+            raise ValueError(f"Unexpected recording ID or frame rate: {paths[2]}")
+        locations[int(info["locationId"])].append(rid)
+        with paths[1].open(encoding="utf-8-sig", newline="") as f:
+            capacity[rid] = sum(max(0,1+(int(row["numFrames"])-201)//stride)
+                                for row in csv.DictReader(f))
+    if smoke:
+        split = {"train":[1], "val":[2]}
+    else:
+        val = sorted(ids[-2] for ids in locations.values())
+        test = sorted(ids[-1] for ids in locations.values())
+        split = {"train":sorted(set(range(1,61))-set(val+test)), "val":val, "test":test}
+    check_split(split, smoke)
+    split_file.parent.mkdir(parents=True, exist_ok=True)
+    split = _freeze(split_file, split)
+    raw_file = split_file.with_name("raw_sha256.json")
+    _freeze(raw_file, hashes)
+    loc = {rid:location for location, ids in locations.items() for rid in ids}
+    return split, capacity, loc, sha256(raw_file)
+
+
+def fit_train_history(raw, missing):
+    """Two-pass population moments in float64, using only valid train histories."""
+    def chunks():
+        for i in range(0,len(raw),2048):
+            h = raw[i:i+2048,:,:15]
+            yield h[~missing[i:i+2048,:,:15]].double()
+
+    total = torch.zeros(6, dtype=torch.float64)
+    n = 0
+    for part in chunks():
+        total += part.sum(0)
+        n += len(part)
+    if n < 2:
+        raise ValueError("Insufficient valid train history")
+    mu = total/n
+    variance = sum((x-mu).square().sum(0) for x in chunks()) / n
+    sd = variance.sqrt()
+    if not torch.isfinite(sd).all() or (sd < 1e-8).any():
+        raise ValueError("Invalid highD train statistics, check channels and units")
+    return mu.float(), sd.float(), n
+
+
+def normalize_batch(raw, missing, mu, sd):
+    if (raw.shape[1:] != (11,40,6) or missing.dtype != torch.bool
+            or missing.shape != raw.shape[:-1] or missing[:,0].any()
+            or not missing[:,1:,15:].all()):
+        raise ValueError("Invalid highD tensor shape or mask")
+    out = torch.zeros_like(raw)
+    h = (raw[:,:,:15] - mu)/sd
+    out[:,:,:15] = h.masked_fill(missing[:,:,:15,None], 0)
+    out[:,0,15:,:2] = (raw[:,0,15:,:2] - mu[:2])/sd[:2]
+    if not torch.isfinite(out).all():
+        raise ValueError("Nonfinite normalized highD features")
+    return out
+
+
+def _statistics(x, mask, fingerprints):
+    mu, sd, valid = fit_train_history(x,mask)
+    stats = dict(fingerprints, norm_method="zscore", ddof=0,
+                 feature_order=["x","y","vx","vy","ax","ay"],
+                 units=["m","m","m/s","m/s","m/s^2","m/s^2"],
+                 sample_count=len(x), valid_points=valid, fit="valid train history only")
+    for j, name in enumerate(("pos","vel","acc")):
+        stats[name+"_mean"] = mu[2*j:2*j+2].tolist()
+        stats[name+"_std"] = sd[2*j:2*j+2].tolist()
+    return mu, sd, stats
 
 
 class Scenario:
-    """
-        交互式场景建模，对原始highd数据在车辆、轨迹、特征级别依次进行处理，重新构建自动驾驶场景
-        参数
-            record_id：60条记录的id，1~60
-            config：参数设置
-    """
+    """Read one recording at a time. Each neighbor lookup stays within this record."""
+    def __init__(self, common):
+        self.record_dir = Path(common["raw_data_dir"])/"data"
+        self.stride = common["window_stride_frames"]
 
-    def __init__(self, record_id, config):
-        self.record_id = record_id
-        self.config = config
-        self.record_dir = f"{self.config['common']['data_dir']}/data"
-        self.point_num = (self.config['common']['his_horizon'] + self.config['common']['fut_horizon']) * \
-                         self.config['common']['sampling_frequency']
+    def read_records(self, rid):
+        # Read just the columns used by the causal pipeline, no CLI or GUI imports.
+        base = self.record_dir
+        static = pd.read_csv(base/f"{rid:02d}_tracksMeta.csv",
+                             usecols=["id","numFrames","initialFrame","finalFrame"])
+        if static["id"].duplicated().any():
+            raise ValueError(f"Duplicate metadata ID in recording {rid}")
+        by_id = {int(row.id):row for row in static.itertuples()}
+        df = pd.read_csv(base/f"{rid:02d}_tracks.csv", usecols=["id",*COLUMNS,*REGIONS],
+                         dtype={key:"int64" for key in ("id","frame",*REGIONS)})
+        if not pd.MultiIndex.from_frame(df[["id","frame"]]).is_monotonic_increasing:
+            df.sort_values(["id","frame"], inplace=True)
+        data = df[list(COLUMNS)].to_numpy(dtype=np.float64)
+        relations = df[list(REGIONS)].to_numpy(dtype=np.int64)
+        ids = df["id"].to_numpy()
+        edges = np.r_[0, np.flatnonzero(np.diff(ids)) + 1, len(ids)]
+        record = {}
+        for a, b in zip(edges,edges[1:]):
+            tid = int(ids[a])
+            meta = by_id[tid]
+            if (meta.numFrames != b-a or meta.initialFrame != data[a,0]
+                    or meta.finalFrame != data[b-1,0]):
+                raise ValueError(f"tracksMeta mismatch at {rid}/{tid}")
+            record[tid] = Track(data[a:b],relations[a:b])
+        if record.keys() != by_id.keys():
+            raise ValueError(f"Track ID mismatch in recording {rid}")
+        return record
 
-    def read_records(self):
-        """
-            读取60个record，并清洗掉无效信息
-            返回值
-                records：包含60个record的字典，key为record id，value为record数据
-        """
-        highd_args = main.create_args()
-        records = {rid: {} for rid in self.record_id}
-        read_bar = tqdm(list(self.record_id - 1))
-        for _, rid in zip(read_bar, self.record_id):
-            rid_str = str(rid).zfill(2)
-            highd_args["input_path"] = f"{self.record_dir}/{rid_str}_tracks.csv"
-            highd_args["input_static_path"] = f"{self.record_dir}/{rid_str}_tracksMeta.csv"
-            highd_args["input_meta_path"] = f"{self.record_dir}/{rid_str}_recordingMeta.csv"
-            tracks = read_csv.read_track_csv(highd_args)
-            track_metas = read_csv.read_static_info(highd_args)
-            record_meta = read_csv.read_meta_info(highd_args)
-            record = {tid: {} for tid in range(1, len(tracks) + 1)}
-            for track, (track_id, track_meta) in zip(tracks, track_metas.items()):
-                valid_track_data = {"trackID": track_id}
-                valid_track_data.update(
-                    {
-                        key: value
-                        for key, value in track.items()
-                        if key
-                           # 这些是轨迹数据中需要过滤掉的部分
-                           not in [
-                               "frontSightDistance",
-                               "backSightDistance",
-                               "dhw",
-                               "thw",
-                               "ttc",
-                               "precedingXVelocity",
-                               "id",
-                           ]
-                    }
-                )
-                valid_track_data.update(
-                    {
-                        key: value
-                        for key, value in track_meta.items()
-                        if key
-                           # 这些是轨迹元数据中的有效部分
-                           in [
-                               "class",
-                               "drivingDirection",
-                               "numLaneChanges",
-                           ]
-                    }
-                )
-                valid_track_data.update(
-                    {
-                        key: value
-                        for key, value in record_meta.items()
-                        if key
-                           # 这些是record元数据中的有效部分
-                           in ["locationId", "upperLaneMarkings", "lowerLaneMarkings"]
-                    }
-                )
-                valid_track_data.update({"recordID": record_meta["id"]})
-                record[track_id] = valid_track_data
-            records[rid] = record
+    def build_scenarios(self, rid, location, audit):
+        record = self.read_records(rid)
+        for tid, target in record.items():
+            audit["tracks_read"] += 1
+            audit["gaps"] += len(target.starts)-1
+            found = False
+            for start in window_starts(target.frames,self.stride):
+                found = True
+                f = int(target.frames[start+75])
+                h, mask, origin, ids, counts = build_history(record, tid, f)
+                future = future_centers(target.data[start+76:start+201], f, origin)
+                audit.update(counts)
+                meta = dict(recordID=rid, locationID=location, trackID=tid, f=f,
+                            frame_first=f-75, row_first=start, centerPoint=origin.tolist(),
+                            neighbor_ids=ids, neighbor_counts=counts,
+                            history_frames=list(range(f-70,f+1,5)),
+                            future_frames=list(range(f+5,f+126,5)),
+                            feature_version=FEATURE_VERSION, norm_method="zscore")
+                yield h, mask, future, meta
+            if not found:
+                audit["tracks_without_window"] += 1
 
-            read_bar.set_description(f"reading records: {rid}/{len(read_bar)}")
 
-        return records
+def _save(path, value):
+    """Round-trip the newly written local file before publishing a manifest."""
+    with path.open("xb") as stream:
+        pickle.dump(value, stream, protocol=pickle.HIGHEST_PROTOCOL)
+    with path.open("rb") as stream:
+        loaded = pickle.load(stream)
+    if isinstance(value, TensorDataset):
+        equal = len(loaded.tensors) == 2 and all(
+            torch.equal(a,b) for a,b in zip(value.tensors, loaded.tensors))
+    else:
+        equal = loaded == value
+    if not equal:
+        raise IOError(f"Cache readback failed: {path}")
 
-    def build_scenarios(self):
-        """
-            构建多个交互式场景
-            返回值
-                scenarios：场景数据，是一个包含多个字典的列表，每个字典都是一个独立的场景，包括场景中的轨迹和元数据
-        """
-        records = self.read_records()
-        scenario_bar = tqdm(list(range(len(records))))
-        scenarios = []
-        for i, (record_id, record) in zip(scenario_bar, records.items()):
-            for track_id, track in record.items():
-                Ltv = len(track["frame"])
-                if Ltv < self.point_num:
-                    # 确保目标车辆轨迹长度符合要求
-                    continue
-                else:
-                    # 获取目标车辆的周围车辆id
-                    sv_ids = np.concatenate(
-                        (
-                            track["leftPrecedingId"].reshape(-1, 1),
-                            track["leftAlongsideId"].reshape(-1, 1),
-                            track["leftFollowingId"].reshape(-1, 1),
-                            track["precedingId"].reshape(-1, 1),
-                            track["followingId"].reshape(-1, 1),
-                            track["rightPrecedingId"].reshape(-1, 1),
-                            track["rightAlongsideId"].reshape(-1, 1),
-                            track["rightFollowingId"].reshape(-1, 1),
-                        ),
-                        axis=-1,
-                    )
-                    # 构建目标车辆轨迹的索引字典，包括目标车辆id，轨迹序列索引，所在车道id，换道次数
-                    tv_indices = dict(id=track_id, index=np.arange(Ltv), laneIDs=track["laneId"],
-                                      laneChangeNum=track["numLaneChanges"])
-                    # 裁剪目标车辆轨迹序列的索引
-                    tv_indices = self.cut_tv_indices(
-                        tv_indices,
-                        (self.config['common']['his_horizon'] + self.config['common']['fut_horizon']) *
-                        self.config['common']['sampling_frequency'],
-                        (self.config['common']['his_horizon'] + self.config['common']['fut_horizon']) *
-                        self.config['common']['sampling_frequency']
-                    )
-                    # 按照目标车辆轨迹裁剪周围车辆轨迹，选取特征并构建场景
-                    for tv_id, tv_idx in tv_indices.items():
-                        idx = tv_idx["index"]
-                        sv_id = sv_ids[idx[: self.config['common']['his_horizon'] * self.config['common'][
-                            'sampling_frequency']], :]
-                        sv_indices = {}
-                        for k in range(sv_id.shape[1]):
-                            unique_id = np.unique(sv_id[:, k])
-                            unique_id = unique_id[unique_id != 0]
-                            if np.size(unique_id) > 0:
-                                for uid in unique_id:
-                                    uid_idx = np.where(sv_id[:, k] == uid)[0]
-                                    if np.size(uid_idx) >= self.config['common']['sampling_frequency'] * 1:
-                                        Tsv = len(record[uid]["frame"])
-                                        sv_indices.update(
-                                            {
-                                                uid: {
-                                                    "keyIndex": uid_idx,
-                                                    "wholeIndex": np.arange(Tsv),
-                                                    "laneIDs": record[uid]["laneId"],
-                                                    "laneChangeNum": record[uid]["numLaneChanges"]
-                                                }
-                                            }
-                                        )
-                        scenario_indices = {tv_id: tv_idx}
-                        if len(sv_indices) > 0:
-                            sv_indices = self.cut_sv_indices(sv_indices)
-                            scenario_indices.update(sv_indices)
-                        scenario_trajs, scenario_meta = self.build_one_scenario(record, scenario_indices)
-                        scenarios.append({"Traj": scenario_trajs, "Meta": scenario_meta})
-            scenario_bar.set_description(
-                f"building scenes from records: {i + 1}/{len(records)}"
-            )
-        print(f"totally built {len(scenarios)} scenarios!")
-        return scenarios
 
-    def cut_tv_indices(self, tv_indices, window, step):
-        """
-            裁剪目标车辆轨迹索引
-            参数
-                tv_indices：目标车辆轨迹索引字典
-                window：滑动窗口宽度
-                step：滑动步长
-            返回值
-                cut_indices：裁剪后的目标车辆轨迹索引字典
-        """
-        cut_indices = dict()
-        id_counter = 0.01
-        if tv_indices["laneChangeNum"] > 0:
-            delta_lane_ids = np.diff(tv_indices["laneIDs"])
-            lc_index = np.nonzero(delta_lane_ids)[0]
-            for idx in lc_index:
-                cut_index = dict(index=np.array([]), lcType=np.array([]))
-                tv_start, tv_end = tv_indices["index"][0], tv_indices["index"][-1]
-                lc_start, lc_end = idx - self.config['common']['his_horizon'] * self.config['common'][
-                    'sampling_frequency'], idx + self.config['common']['fut_horizon'] * self.config['common'][
-                                       'sampling_frequency']
-                delta_start, delta_end = lc_start - tv_start, tv_end - lc_end
-                if delta_start >= 0 and delta_end >= 0:
-                    cut_index["index"] = tv_indices["index"][lc_start:lc_end]
-                elif delta_start < 0 and delta_end >= 0:
-                    cut_index["index"] = tv_indices["index"][lc_start + abs(delta_start): lc_end + abs(delta_start)]
-                elif delta_start >= 0 and delta_end < 0:
-                    cut_index["index"] = tv_indices["index"][lc_start - abs(delta_end) + 1:lc_end - abs(delta_end) + 1]
-                if delta_lane_ids[idx] < 0:
-                    cut_index["lcType"] = np.array(-1)
-                elif delta_lane_ids[idx] > 0:
-                    cut_index["lcType"] = np.array(1)
-                cut_indices.update({tv_indices["id"] + id_counter: cut_index})
-                id_counter += 0.01
-        else:
-            for i in range(0, len(tv_indices["index"]) - window + 1, step):
-                cut_index = dict(index=np.array([]), lcType=np.array([]))
-                cut_index["index"] = tv_indices["index"][i: i + window]
-                cut_index["lcType"] = np.array(0)
-                cut_indices.update({tv_indices["id"] + id_counter: cut_index})
-                id_counter += 0.01
+def _source_hash():
+    root = Path(__file__).resolve().parents[1]
+    return hashlib.sha256("".join(sha256(root/path) for path in (
+        "build_data.py", "highd/my_highd.py", "highd/causal_features.py"
+    )).encode()).hexdigest()
 
-        return cut_indices
 
-    def cut_sv_indices(self, sv_indices):
-        """
-            裁剪周围车辆轨迹索引
-            参数
-                sv_indices：周围车辆轨迹索引字典
-            返回值
-                cut_indices：裁剪后的目标车辆轨迹索引字典
-        """
-        cut_indices = dict()
-        for sv_id, sv_index in sv_indices.items():
-            cut_index = dict(index=np.array([]), lcType=np.array([]))
-            key_start, key_end = sv_index["keyIndex"][0], sv_index["keyIndex"][-1]
-            whole_start, whole_end = sv_index["wholeIndex"][0], sv_index["wholeIndex"][-1]
-            delta_lane_ids = np.diff(sv_index["laneIDs"])
-            lc_index = np.nonzero(delta_lane_ids)[0]
-            if key_start + self.point_num <= whole_end:
-                cut_index["index"] = sv_index["wholeIndex"][key_start:key_start + self.point_num]
-            else:
-                delta_index = self.point_num - (whole_end - key_start + 1)
-                if key_start - delta_index >= whole_start:
-                    cut_index["index"] = sv_index["wholeIndex"][key_start - delta_index:whole_end + 1]
-                else:
-                    if len(sv_index["wholeIndex"]) >= self.config['common']['his_horizon'] * \
-                            self.config['common']['sampling_frequency']:
-                        cut_index["index"] = sv_index["wholeIndex"][whole_start:whole_end + 1]
-            if len(cut_index["index"]) > 0:
-                if sv_index["laneChangeNum"] == 0:
-                    cut_index["lcType"] = np.array(0)
-                elif sv_index["laneChangeNum"] > 0:
-                    for idx in lc_index:
-                        if delta_lane_ids[idx] < 0:
-                            cut_index["lcType"] = np.array(-1)
-                        elif delta_lane_ids[idx] > 0:
-                            cut_index["lcType"] = np.array(1)
-                cut_index["lcType"] = np.array(cut_index["lcType"])
-                cut_indices.update({sv_id: cut_index})
-        return cut_indices
-
-    def build_one_scenario(self, record, indices):
-        """
-            构建一个交互式场景
-            参数
-                record：当前目标车辆及相关的周围车辆所在的record
-                indices：目标车辆和周围车辆的轨迹索引字典
-            返回值
-                scenario_trajs：当前场景的轨迹数据
-                scenario_meta：当前场景的元数据
-        """
-        scenario_trajs = []
-        scenario_lanes = []
-        scenario_meta = {
-            "locationID": 0,
-            "recordID": 0,
-            "trackID": [],
-            "laneID": [],
-            "axisRange": [],
-            "centerPoint": [],
-            "trackFrame": [],
-            "lane": [],
-            "centerLine": [],
-        }
-        X = []
-        Y = []
-        for i, (traj_id, traj_idx) in enumerate(indices.items()):
-            traj = record[np.floor(traj_id)]
-            lc_type = traj_idx["lcType"]
-            if i == 0:
-                if traj["drivingDirection"] == 1:
-                    Y.append(traj["upperLaneMarkings"])
-                    scenario_meta["laneID"] = np.arange(1, len(traj["upperLaneMarkings"]))
-                    lc_type = lc_type * (-1)
-                elif traj["drivingDirection"] == 2:
-                    Y.append(traj["lowerLaneMarkings"])
-                    scenario_meta["laneID"] = np.arange(1, len(traj["lowerLaneMarkings"]))
-                scenario_meta["recordID"] = traj["recordID"]
-                scenario_meta["locationID"] = traj["locationId"]
-                scenario_meta["centerPoint"] = np.array(
-                    [traj["bbox"][self.config['common']['his_horizon'] * self.config['common'][
-                        'sampling_frequency'] - 1, 0],
-                     traj["bbox"][self.config['common']['his_horizon'] * self.config['common'][
-                         'sampling_frequency'] - 1, 1]])
-            scenario_meta["trackID"].append(traj_id)
-
-            x = traj["bbox"][:, 0] + 0.5 * traj["bbox"][:, 2]
-            y = traj["bbox"][:, 1] + 0.5 * traj["bbox"][:, 3]
-            vx = traj["xVelocity"]
-            vy = traj["yVelocity"]
-            ax = traj["xAcceleration"]
-            ay = traj["yAcceleration"]
-            track_class = traj["class"]
-            if track_class == "Car":
-                track_class = np.full(len(x), fill_value=1)
-            elif track_class == "Truck":
-                track_class = np.full(len(x), fill_value=2)
-            direction = np.full(len(x), fill_value=traj["drivingDirection"])
-            lc_type = np.full(len(x), fill_value=lc_type)
-            frame = traj["frame"]
-
-            traj = np.concatenate(
-                (
-                    x.reshape(-1, 1),
-                    y.reshape(-1, 1),
-                    vx.reshape(-1, 1),
-                    vy.reshape(-1, 1),
-                    ax.reshape(-1, 1),
-                    ay.reshape(-1, 1),
-                    track_class.reshape(-1, 1),
-                    direction.reshape(-1, 1),
-                    lc_type.reshape(-1, 1),
-                    frame.reshape(-1, 1)
-                ),
-                axis=-1,
-            )[traj_idx["index"], :]
-            scenario_meta["trackFrame"].append(frame[traj_idx["index"]])
-            X.append(traj[:, 0])
-            scenario_trajs.append(traj)
-        X = np.concatenate(X, axis=0).reshape(-1)
-        Y = np.array(Y).reshape(-1)
-
-        scenario_meta["axisRange"] = np.array(
-            [
-                np.min(X),
-                np.max(X),
-                np.min(Y),
-                np.max(Y),
-            ]
-        )
-        scenario_meta["trackID"] = np.array(scenario_meta["trackID"])
-        for y in Y:
-            lane = np.array([[scenario_meta["axisRange"][0], y], [scenario_meta["axisRange"][1], y]])
-            scenario_lanes.append(lane)
-        scenario_trajs = self.process_trajs(scenario_trajs, scenario_meta)
-        scenario_lanes, scenario_centerlines = self.process_lanes(scenario_lanes, scenario_meta)
-        scenario_meta["lane"] = scenario_lanes
-        scenario_meta["centerLine"] = scenario_centerlines
-
-        return scenario_trajs, scenario_meta
-
-    def process_trajs(self, trajs, meta):
-        """
-            选取特征并进行归一化、中心化和下采样处理
-            参数
-                trajs：当前场景的原始轨迹数据
-                meta：当前场景的元数据
-            返回值
-                processed_trajs：经过特征处理后的轨迹数据
-        """
-        processed_trajs = []
-        frames = np.concatenate(meta["trackFrame"], axis=0)
-        frame_min, frame_max = frames.min(), frames.max()
-        xmin, xmax, ymin, ymax = meta["axisRange"]
-        xc, yc = meta["centerPoint"]
-
-        for traj in trajs:
-            # 中心化和归一化
-            traj[:, 0] = (traj[:, 0] - xc) / (xmax - xmin)
-            traj[:, 1] = (traj[:, 1] - yc) / (ymax - ymin)
-            traj[:, 2] = traj[:, 2] / (xmax - xmin)
-            traj[:, 3] = traj[:, 3] / (ymax - ymin)
-            traj[:, 4] = traj[:, 4] / (xmax - xmin)
-            traj[:, 5] = traj[:, 5] / (ymax - ymin)
-            traj[:, -1] = (traj[:, -1] - frame_min) / (frame_max - frame_min)
-            # 对不足标准长度的轨迹进行0填充和掩码标记
-            L, D = traj.shape
-            deltaL = (self.config['common']['his_horizon'] + self.config['common']['fut_horizon']) * \
-                     self.config['common']['sampling_frequency'] - L
-            mask = np.zeros((self.config['common']['his_horizon'] + self.config['common']['fut_horizon']) *
-                            self.config['common']['sampling_frequency'])
-            if deltaL > 0:
-                pad = np.zeros((deltaL, D))
-                traj = np.concatenate((traj, pad), axis=0)
-                mask[-deltaL:] = 1
-            traj = np.concatenate((traj, mask.reshape(-1, 1)), axis=-1)
-            ds_traj = []
-            # 5倍下采样，采样后相邻轨迹点间隔0.2s
-            for i in range(L):
-                if i % (self.config['common']['sampling_frequency'] // self.config['common'][
-                    'downsampling_rate']) == 0:
-                    ds_traj.append(traj[i, :].reshape(1, -1))
-            ds_traj = np.concatenate(ds_traj, axis=0)
-            processed_trajs.append(ds_traj)
-        processed_trajs = np.concatenate(processed_trajs, axis=0)
-
-        return processed_trajs
-
-    def process_lanes(self, lanes, meta):
-        """
-            处理车道线，对车道线进行插值，并推算车道中心线
-            参数
-                lanes：车道线横坐标
-                meta：当前场景的元数据
-            返回值
-                Lanes：处理后的车道线
-                CenterLines：车道中心线
-        """
-        Lanes = []
-        # CenterLineVecs = []
-        CenterLines = []
-        xmin, xmax, ymin, ymax = meta["axisRange"]
-        xc, yc = meta["centerPoint"]
-        lane_ids = meta["laneID"]
-        for lane in lanes:
-            x, y = lane[:, 0], lane[:, 1]
-            dists = np.sqrt(np.diff(x) ** 2 + np.diff(y) ** 2)
-            cumulative_dists = np.concatenate((np.array([0]), np.cumsum(dists)))
-            total_dist = cumulative_dists[-1]
-            new_dists = np.arange(0, total_dist, self.config['common']['lanepoint_interval'])
-            new_dists = np.append(new_dists, total_dist)
-            interp_func_x = interp1d(cumulative_dists, x, kind="linear")
-            interp_func_y = interp1d(cumulative_dists, y, kind="linear")
-            # new_x = (interp_func_x(new_dists) - xc) / (xmax - xmin)
-            # new_y = (interp_func_y(new_dists) - yc) / (ymax - ymin)
-            new_x = interp_func_x(new_dists)
-            new_y = interp_func_y(new_dists)
-            lane = np.concatenate((new_x.reshape(-1, 1), new_y.reshape(-1, 1)), axis=-1)
-            Lanes.append(lane)
-        for i in range(len(Lanes) - 1):
-            center_line = (Lanes[i] + Lanes[i + 1]) / 2
-            lane_id = np.full([len(center_line), 1], fill_value=lane_ids[i])
-            center_line = np.concatenate((center_line, lane_id), axis=-1)
-            CenterLines.append(self.pad_center_line(center_line))
-            L, D = center_line.shape
-            window, step = self.config['common']['lanepoint_num'], self.config['common']['lanepoint_num'] - 1
-            n = (L - 1) // step
-            deltaL = (n + 1) * step + 1 - L
-            mask = np.array([])
-            if 0 < deltaL < step:
-                mask = np.zeros(L + deltaL)
-                mask[-deltaL:] = 1
-                pad = np.zeros((deltaL, D))
-                center_line = np.concatenate((center_line, pad), axis=0)
-            elif deltaL == step:
-                mask = np.zeros(L)
-            center_line = np.concatenate((center_line, mask.reshape(-1, 1)), axis=-1)
-            L1, D1 = center_line.shape
-            center_polylines = []
-            for j in range(0, L1 - window + 1, step):
-                center_polylines.append(center_line[j: j + window, :])
-            # for line in center_polylines:
-            #     for k in range(line.shape[0] - 1):
-            #         x1 = line[k, 0]
-            #         y1 = line[k, 1]
-            #         x2 = line[k + 1, 0]
-            #         y2 = line[k + 1, 1]
-            #         _id_ = line[k + 1, 2]
-            #         m = line[k + 1, 3]
-            #         if m == 0:
-            #             CenterLineVecs.append([x1, y1, x2, y2, x2 - x1, y2 - y1, _id_, m])
-            #         elif m == 1:
-            #             CenterLineVecs.append([0, 0, 0, 0, 0, 0, 0, m])
-        # CenterLineVecs = np.array(CenterLineVecs)
-        CenterLines = np.concatenate(CenterLines, axis=0)
-        return Lanes, CenterLines
-
-    def pad_center_line(self, line):
-        """
-            对车道中心线进行0填充，使得每段中心线序列等长
-            参数
-                line：车道中心线序列
-            返回值
-                line：填充后的车道中心线
-        """
-        L, D = line.shape
-        mask = np.zeros(L)
-        resL = L % self.config['common']['lanepoint_num']
-        if resL > 0:
-            pad = np.zeros((self.config['common']['lanepoint_num'] - resL, D))
-            line = np.concatenate([line, pad], axis=0)
-            mask = np.concatenate((mask, np.ones(self.config['common']['lanepoint_num'] - resL)), axis=0)
-        line = np.concatenate([line, mask.reshape(-1, 1)], axis=-1)
-        return line
+def _verify_existing(dest, fingerprints, names):
+    manifest = json.loads((dest/"cache_manifest.json").read_text(encoding="utf-8"))
+    if (any(manifest[k] != value for k,value in fingerprints.items())
+            or manifest["format"] != FORMAT or set(manifest["files"]) != names):
+        raise ValueError(f"Cache version mismatch at {dest}. Choose another data_dir.")
+    for name, expected in manifest["files"].items():
+        if sha256(dest/name) != expected:
+            raise ValueError(f"Corrupted cache file: {dest/name}")
+    return manifest
 
 
 class DataSet:
-    """
-        数据集划分类，每个场景作为一个样本，划分训练集、验证集和测试集
-        参数
-            scenarios：场景数据列表
-            config：配置参数
-    """
+    """Build each partition once. Rebuild receives only a contiguous history copy."""
+    def __init__(self, config):
+        common = config["common"]
+        self.scenarios = Scenario(common)
+        self.dest = Path(common["data_dir"])
+        self.smoke = common["smoke"]
+        split_file = Path(common["split_file"])
+        self.split, self.capacity, self.locations, raw_hash = inventory(
+            self.scenarios.record_dir, split_file, self.smoke, self.scenarios.stride)
+        self.fingerprints = dict(split_sha256=sha256(split_file), raw_sha256=raw_hash,
+                                 source_sha256=_source_hash(), feature_version=FEATURE_VERSION,
+                                 window_stride_frames=self.scenarios.stride, smoke=self.smoke)
 
-    def __init__(self, scenarios, config):
-        self.config = config
-        self.Trajs, self.TrajMasks, self.Metas = [], [], []
-        for scenario in scenarios:
-            self.Trajs.append(torch.as_tensor(scenario["Traj"][:, :-1], dtype=torch.float32))
-            self.TrajMasks.append(torch.as_tensor(scenario["Traj"][:, -1], dtype=torch.bool))
-            self.Metas.append(scenario["Meta"])
-        self.batch_size = self.config['common']['B']
-        self.This = self.config['common']['Th']
-        self.Tfut = self.config['common']['Tf']
-        self.dataloader_dir = self.config['common']['data_dir']
-        if not os.path.exists(self.dataloader_dir):
-            os.makedirs(self.dataloader_dir)
+    def _collect(self, part):
+        ids = self.split[part]
+        n = sum(self.capacity[rid] for rid in ids)
+        if self.smoke:
+            n = min(SMOKE_LIMIT,n)
+        x = np.zeros((n,11,40,6), dtype=np.float32)
+        mask = np.ones((n,11,40), dtype=bool)
+        dense = np.empty((n,125,2), dtype=np.float32) if part != "train" else None
+        metas, audit = [], Counter()
+        keys = set()
+        for rid in ids:
+            before = len(metas)
+            for h, missing, future, meta in self.scenarios.build_scenarios(
+                    rid, self.locations[rid], audit):
+                key = (meta["recordID"],meta["trackID"],meta["f"])
+                if key in keys or key[0] != rid:
+                    raise ValueError(f"Invalid sample key: {key}")
+                keys.add(key)
+                i = len(metas)
+                x[i,:,:15], mask[i,:,:15] = h, missing
+                x[i,0,15:,:2], mask[i,0,15:] = future[4::5], False
+                if dense is not None:
+                    dense[i] = future
+                metas.append(meta)
+                if self.smoke and len(metas) >= SMOKE_LIMIT:
+                    break
+            print(f"  {part} {rid:02d}  {len(metas)-before} windows", flush=True)
+        m = len(metas)
+        if not m:
+            raise ValueError(f"Empty partition: {part}")
+        audit["skipped_by_gaps"] = n-m
+        audit["missing_history"] = int(mask[:m,:,:15].sum())
+        audit["valid_history"] = m*11*15-audit["missing_history"]
+        audit["positive_vx"] = int((x[:m,0,14,2] > 0).sum())
+        audit["negative_vx"] = int((x[:m,0,14,2] < 0).sum())
+        audit["peak_abs_ax_ay"] = np.abs(x[:m,0,:15,4:6]).max(axis=(0,1)).tolist()
+        if dense is not None:
+            np.save(self.root/"pred"/f"{part}_future.npy",dense[:m], allow_pickle=False)
+        if part == "val":
+            np.save(self.root/"pred"/"val_history.npy",x[:m,:,:15], allow_pickle=False)
+        return torch.from_numpy(x[:m]), torch.from_numpy(mask[:m]), metas, dict(audit)
+
+    def _write(self, part, index):
+        x, mask, metas, audit = self._collect(part)
+        pred = self.root/"pred"
+        if part == "train":
+            self.mu, self.sd, self.stats = _statistics(x, mask, self.fingerprints)
+            _write_json(pred/"norm_stats.json",self.stats)
+            _save(pred/"norm_stats.pkl",self.stats)
+            print("Train history statistics:", self.stats, flush=True)
+        for i in range(0,len(x),2048):
+            x[i:i+2048] = normalize_batch(x[i:i+2048],mask[i:i+2048],self.mu,self.sd)
+        for m in metas:
+            m["norm_stats"] = self.stats
+            index.writerow([part,m["recordID"],m["trackID"],m["f"],m["frame_first"],
+                            m["locationID"],*m["centerPoint"]," ".join(map(str,m["neighbor_ids"]))])
+        _save(pred/f"{part}_loader.pkl",TensorDataset(x,mask))
+        _save(pred/f"{part}_meta.pkl",metas)
+        if part != "test":
+            rebuild = self.root/"rebuild"
+            history = TensorDataset(x[:,:,:15].contiguous(),mask[:,:,:15].contiguous())
+            _save(rebuild/f"{part}_loader.pkl",history)
+            _save(rebuild/f"{part}_meta.pkl",metas)
+        return len(metas), audit
 
     def build_dataset(self):
-        """
-            构建通用数据集，训练：验证：测试=8：1：1
-            返回值
-                train_set：训练集TensorDataset对象
-                train_metas：训练集元数据列表
-                val_set：验证集TensorDataset对象
-                val_metas：验证集元数据列表
-                test_set：测试集TensorDataset对象
-                test_metas：测试集元数据列表
-        """
-        print("Building dataset...")
-        self.Trajs = rearrange(
-            rnn_utils.pad_sequence(self.Trajs, batch_first=True, padding_value=0),
-            "B (N T) Da -> B N T Da",
-            T=self.This + self.Tfut,
-        )
-        self.TrajMasks = rearrange(
-            rnn_utils.pad_sequence(self.TrajMasks, batch_first=True, padding_value=True),
-            "B (N T) -> B N T",
-            T=self.This + self.Tfut,
-        )
-
-        datazip = list(zip(self.Trajs.unsqueeze(1), self.TrajMasks.unsqueeze(1), self.Metas))
-        train_data, val_data = train_test_split(datazip, test_size=0.2, random_state=42)
-        val_data, test_data = train_test_split(val_data, test_size=0.5, random_state=42)
-        (train_trajs, train_traj_masks, train_metas) = zip(*train_data)
-        (val_trajs, val_traj_masks, val_metas) = zip(*val_data)
-        (test_trajs, test_traj_masks, test_metas) = zip(*test_data)
-        train_set = data.TensorDataset(
-            torch.cat(train_trajs, dim=0),
-            torch.cat(train_traj_masks, dim=0),
-        )
-        val_set = data.TensorDataset(
-            torch.cat(val_trajs, dim=0),
-            torch.cat(val_traj_masks, dim=0),
-        )
-        test_set = data.TensorDataset(
-            torch.cat(test_trajs, dim=0),
-            torch.cat(test_traj_masks, dim=0),
-        )
-        return train_set, train_metas, val_set, val_metas, test_set, test_metas
-
-    def build_pred_dataloader(self):
-        """
-            构建轨迹预测数据集，训练：验证：测试=8：1：1
-        """
-        train_set, train_metas, val_set, val_metas, test_set, test_metas = self.build_dataset()
-#        train_loader = data.DataLoader(
-#            train_set, batch_size=self.batch_size, shuffle=False, drop_last=True
-#        )
-#        val_loader = data.DataLoader(
-#            val_set, batch_size=self.batch_size, shuffle=False, drop_last=True
-#        )
-#        test_loader = data.DataLoader(
-#            test_set, batch_size=self.batch_size, shuffle=False, drop_last=True
-#        )
-
-        train_metas = self.divide_meta_bacthes(train_metas, drop_last=True)
-        val_metas = self.divide_meta_bacthes(val_metas, drop_last=True)
-        test_metas = self.divide_meta_bacthes(test_metas, drop_last=True)
-
-        joblib.dump(
-            train_set, f"{self.dataloader_dir}/pred/train_loader.pkl"
-        )
-        joblib.dump(train_metas, f"{self.dataloader_dir}/pred/train_meta.pkl")
-        joblib.dump(val_set, f"{self.dataloader_dir}/pred/val_loader.pkl")
-        joblib.dump(val_metas, f"{self.dataloader_dir}/pred/val_meta.pkl")
-        joblib.dump(test_set, f"{self.dataloader_dir}/pred/test_loader.pkl")
-        joblib.dump(test_metas, f"{self.dataloader_dir}/pred/test_meta.pkl")
-
-        print("Done!")
-
-    def build_rebuild_dataloader(self):
-        """
-            构建轨迹重构数据集，训练：验证=9：1
-        """
-        print("Building traj rebuild dataloader...")
-        train_set, train_metas, val_set, val_metas, test_set, test_metas = self.build_dataset()
-        train_set = data.ConcatDataset([train_set, val_set])
-        train_metas += val_metas
-        val_set = test_set
-        val_metas = test_metas
-#        train_loader = data.DataLoader(
-#            train_set, batch_size=self.batch_size, shuffle=False, drop_last=True
-#        )
-#        val_loader = data.DataLoader(
-#            val_set, batch_size=self.batch_size, shuffle=False, drop_last=True
-#        )
-        train_metas = self.divide_meta_bacthes(train_metas, drop_last=True)
-        val_metas = self.divide_meta_bacthes(val_metas, drop_last=True)
-        joblib.dump(train_set, f"{self.dataloader_dir}/rebuild/train_loader.pkl")
-        joblib.dump(train_metas, f"{self.dataloader_dir}/rebuild/train_meta.pkl")
-        joblib.dump(val_set, f"{self.dataloader_dir}/rebuild/val_loader.pkl")
-        joblib.dump(val_metas, f"{self.dataloader_dir}/rebuild/val_meta.pkl")
-
-        print("Done!")
-
-    def divide_meta_bacthes(self, meta, drop_last):
-        """
-            按批量划分元数据
-            参数
-                meta：元数据列表
-                drop_last：标志位，如果为1且最后一个批量的大小不足128,则丢该批量的元数据
-            返回值
-                metaBatches：按批量重新划分的元数据多级列表，第一个维度为批量数，第二个维度为单个批量的大小，即128
-        """
-        metaBatches = []
-        for i in range(0, len(meta), self.batch_size):
-            batch = meta[i: i + self.batch_size]
-            metaBatches.append(batch)
-        if drop_last == True and len(metaBatches[-1]) < self.batch_size:
-            metaBatches.pop()
-        return metaBatches
-
-
-if __name__ == "__main__":
-    config = load_config("./config.yaml")
-    scenarios = Scenario(np.arange(1, 61), config).build_scenarios()
-    DataSet(scenarios, config).build_pred_dataloader()
-    DataSet(scenarios, config).build_rebuild_dataloader()
+        """Validate existing cache, or atomically publish a new one after readback."""
+        names = {"pred/norm_stats.json","pred/norm_stats.pkl","sample_index.csv",
+                 "pred/val_history.npy","pred/val_future.npy"}
+        for part in self.split:
+            if part == "test":
+                names.add("pred/test_future.npy")
+            for stage in (["pred"] if part=="test" else ["pred","rebuild"]):
+                names.update(f"{stage}/{part}_{item}.pkl" for item in ("loader","meta"))
+        if self.dest.exists() and any(self.dest.iterdir()):
+            return _verify_existing(self.dest,self.fingerprints,names)
+        self.dest.parent.mkdir(parents=True,exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=self.dest.parent,prefix=".build-") as temp:
+            self.root = Path(temp)/"cache"
+            (self.root/"pred").mkdir(parents=True)
+            (self.root/"rebuild").mkdir()
+            counts, audit = {}, {}
+            with (self.root/"sample_index.csv").open("x",encoding="utf-8",newline="") as f:
+                index = csv.writer(f)
+                index.writerow(["split","recordID","trackID","f","frame_first","locationID",
+                                "center_x","center_y","neighbor_ids"])
+                # JSON keys may be sorted alphabetically; always fit train before any other split.
+                for part in SPLITS:
+                    if part in self.split:
+                        counts[part], audit[part] = self._write(part,index)
+            files = {name:sha256(self.root/name) for name in sorted(names)}
+            manifest = dict(self.fingerprints, format=FORMAT, counts=counts, files=files,
+                            audit=audit, norm_sha256=files["pred/norm_stats.json"])
+            _write_json(self.root/"cache_manifest.json",manifest)
+            self.root.rename(self.dest)
+            return manifest

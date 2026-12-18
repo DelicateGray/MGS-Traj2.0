@@ -1,7 +1,6 @@
 import torch
 import torch.nn as nn
 
-from config import *
 from model.utils.model_utils import (
     AggregationBlock,
     PositionEmbedding,
@@ -11,11 +10,10 @@ from model.utils.model_utils import (
 
 
 class SpatiotemporalNet(nn.Module):
-    def __init__(self, insize, out_size, head_num, max_drop_prob=0.2, att_depth=2):
+    def __init__(self, insize, out_size, head_num, Lmax, max_drop_prob=0.2, att_depth=2, pe_type="learned"):
         super(SpatiotemporalNet, self).__init__()
         self.proj_layer = nn.Linear(insize, out_size)
-        self.config = load_config("./config.yaml")
-        self.pos_embed = PositionEmbedding(self.config['common']['Lmax'], out_size)
+        self.pos_embed = PositionEmbedding(Lmax, out_size, pe_type=pe_type)
         drop_prob = [
             prob.item() for prob in torch.linspace(0, max_drop_prob, att_depth)
         ]
@@ -25,44 +23,20 @@ class SpatiotemporalNet(nn.Module):
                 for i in range(att_depth)
             ]
         )
-    
-    def forward(self, x, x_mask):
-        B, N, L, D = x.shape
-        
-        # 1. 投影
-        x = self.proj_layer(x.reshape(B * N * L, D)).reshape(B, N, L, -1)
-        
-        # 2. [核心修改] 向量化处理
-        # 将 Batch 和 N 维度合并，视为 B*N 个独立的序列进行并行处理
-        x_reshaped = x.view(B * N, L, -1)      # (B*N, L, D)
-        x_mask_reshaped = x_mask.view(B * N, L) # (B*N, L)
-        
-        # 3. 位置编码 (PositionEmbedding 支持 (Batch, L, D))
-        x_emb = self.pos_embed(x_reshaped)
-        
-        # 4. 并行通过 Transformer 层
-        # 此时 batch size 为 B*N (例如 1024*11 = 11264)，这才能吃满 4090
-        for attlayer in self.att_layer:
-            x_emb = attlayer(x_emb, x_mask_reshaped)
-            
-        # 5. 还原维度
-        x_embs = x_emb.view(B, N, L, -1) # (B, N, L, D)
 
-        return x_embs
-    
-#    def forward(self, x, x_mask):
-#        B, N, L, D = x.shape
-#        x = self.proj_layer(x.reshape(B * N * L, D)).reshape(B, N, L, -1)
-#        x_embs = []
-#        for i in range(B):
-#            scene_emb = self.pos_embed(x[i, :, :, :])
-#            scene_mask = x_mask[i, :, :]
-#            for attlayer in self.att_layer:
-#                scene_emb = attlayer(scene_emb, scene_mask)
-#            x_embs.append(scene_emb.unsqueeze(0))
-#        x_embs = torch.cat(x_embs, dim=0).to(x.device)
-#
-#        return x_embs
+    def forward(self, x, x_mask, hidden=None):
+        """Hide measured features while preserving artificial reconstruction queries."""
+        batch, slots, steps, _ = x.shape
+        blocked = x_mask if hidden is None else (x_mask | hidden)
+        x = self.proj_layer(x.masked_fill(blocked[..., None], 0))
+        # Remove the linear bias on all hidden positions before adding time embeddings.
+        x = x.masked_fill(blocked[..., None], 0).reshape(batch * slots, steps, -1)
+        missing = x_mask.reshape(batch * slots, steps)
+        keys = blocked.reshape(batch * slots, steps)
+        x = self.pos_embed(x).masked_fill(missing[..., None], 0)
+        for layer in self.att_layer:
+            x = layer(x, keys, query_mask=missing)
+        return x.reshape(batch, slots, steps, -1)
 
 
 class AggregationNet(nn.Module):
@@ -72,7 +46,7 @@ class AggregationNet(nn.Module):
 
     def forward(self, x, x_mask):
         B, N, L, D = x.shape
-        output = self.agg(x.view(B * N, L, D), x_mask.view(B * N, L)).view(B, N, -1)
+        output = self.agg(x.reshape(B * N, L, D), x_mask.reshape(B * N, L)).view(B, N, -1)
         output_mask = torch.all(x_mask, dim=-1).view(B, N)
         output = repadding(output, output_mask, 0)
 
@@ -95,3 +69,81 @@ class SocialNet(nn.Module):
             x = att_layer(x, x_mask)
         output = x
         return output
+
+
+class SocialNetV2(nn.Module):
+    """
+    升级版异构图交互网络 (Phase 3)。
+
+    原始 SocialNet 仅建模 agent↔agent 自注意力。
+    V2 新增 agent→lane cross-attention，使轨迹编码与地图上下文深度交互。
+
+    架构 (每层):
+        agent_feat → self-attn (agent↔agent)   → agent_feat'
+        agent_feat' + lane_feats → cross-attn   → lane-aware agent_feat
+
+    Args:
+        hidden_size:   特征维度 De。
+        head_num:      多头注意力头数。
+        max_drop_prob: 最大 dropout 比例。
+        depth:         Transformer 层数。
+    """
+
+    def __init__(
+        self, hidden_size=256, head_num=8, max_drop_prob=0.2, depth=3,
+    ):
+        super().__init__()
+        drop_prob = [prob.item() for prob in torch.linspace(0, max_drop_prob, depth)]
+
+        # Agent self-attention
+        self.agent_att = nn.ModuleList([
+            TransformerEncoderBlock(hidden_size, head_num, drop_prob[i])
+            for i in range(depth)
+        ])
+
+        # Agent→Lane cross-attention
+        self.lane_cross = nn.ModuleList([
+            nn.MultiheadAttention(
+                hidden_size, head_num, dropout=drop_prob[i], batch_first=True,
+            )
+            for i in range(depth)
+        ])
+        self.lane_norm = nn.ModuleList([
+            nn.LayerNorm(hidden_size) for _ in range(depth)
+        ])
+        self.lane_ffn = nn.ModuleList([
+            nn.Sequential(
+                nn.Linear(hidden_size, hidden_size * 4), nn.ReLU(),
+                nn.Dropout(drop_prob[i]), nn.Linear(hidden_size * 4, hidden_size),
+            )
+            for i in range(depth)
+        ])
+
+    def forward(
+        self,
+        agent_feat: torch.Tensor,      # (B, N, De)
+        agent_mask: torch.Tensor,      # (B, N)  False=有效
+        lane_feats: torch.Tensor = None,  # (B, L, De) 可选
+        lane_mask: torch.Tensor = None,   # (B, L) 可选
+    ) -> torch.Tensor:
+        """
+        若未传入 lane_feats，退化为 SocialNet 行为。
+
+        Returns: agent_feat (B, N, De)
+        """
+        has_lanes = lane_feats is not None and lane_mask is not None
+
+        for i in range(len(self.agent_att)):
+            agent_feat = self.agent_att[i](agent_feat, agent_mask)
+
+            if has_lanes:
+                ca_out, _ = self.lane_cross[i](
+                    query=agent_feat, key=lane_feats, value=lane_feats,
+                    key_padding_mask=lane_mask,
+                )
+                agent_feat = self.lane_norm[i](agent_feat + ca_out)
+                agent_feat = self.lane_norm[i](
+                    agent_feat + self.lane_ffn[i](agent_feat)
+                )
+
+        return agent_feat
